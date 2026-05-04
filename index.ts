@@ -6,7 +6,7 @@ import {
 	isWriteToolResult,
 } from "@mariozechner/pi-coding-agent";
 import type { SelectItem } from "@mariozechner/pi-tui";
-import { Container, Key, Markdown, SelectList, Text, matchesKey, truncateToWidth, visibleWidth } from "@mariozechner/pi-tui";
+import { Container, Key, Markdown, SelectList, Text, matchesKey, visibleWidth } from "@mariozechner/pi-tui";
 import type { Component } from "@mariozechner/pi-tui";
 import { createTwoFilesPatch } from "diff";
 import {
@@ -53,7 +53,6 @@ type TrackedFile = {
 type PendingSnapshot = {
 	path: string;
 	absPath: string;
-	beforeMtimeMs: number | null;
 };
 
 // On-disk manifest — JSON wrapper with metadata
@@ -75,6 +74,10 @@ type DiskFileEntry = {
 const BINARY_THRESHOLD = 8192;
 const MANIFEST_FILE = "manifest.json";
 const MANIFEST_VERSION = 1;
+
+// Overlay action identifiers — avoids magic string comparisons
+const ACTION_ACCEPT = "__accept__";
+const ACTION_DECLINE = "__decline__";
 
 // ---------------------------------------------------------------------------
 // Path helpers
@@ -292,11 +295,19 @@ async function cleanBaselinesDir(cwd: string, sessionId: string): Promise<void> 
 // File helpers
 // ---------------------------------------------------------------------------
 
-async function readTextOrNull(absPath: string): Promise<string | null> {
+/**
+ * Read file content, distinguishing "not found" from "unreadable".
+ * - { content } — file read successfully
+ * - { notFound: true } — file does not exist (ENOENT)
+ * - { unreadable: true } — file exists but couldn't be read (permissions, I/O, etc.)
+ */
+async function readFileContent(absPath: string): Promise<{ content: string } | { notFound: true } | { unreadable: true }> {
 	try {
-		return await readFile(absPath, "utf-8");
-	} catch {
-		return null;
+		const content = await readFile(absPath, "utf-8");
+		return { content };
+	} catch (e: any) {
+		if (e?.code === "ENOENT") return { notFound: true };
+		return { unreadable: true };
 	}
 }
 
@@ -394,6 +405,7 @@ class BorderedContainer implements Component {
 class ScrollView implements Component {
 	private inner: Component;
 	private _offset = 0;
+	private _scrollToEnd = false;
 	private maxVisibleRows: number;
 
 	constructor(inner: Component, maxVisibleRows: number) {
@@ -403,20 +415,23 @@ class ScrollView implements Component {
 
 	scrollUp(n: number = 1): void {
 		this._offset = Math.max(0, this._offset - n);
+		this._scrollToEnd = false;
 	}
 
 	scrollDown(n: number = 1): void {
 		this._offset += n;
+		this._scrollToEnd = false;
 		// Will be clamped in render()
 	}
 
 	scrollToTop(): void {
 		this._offset = 0;
+		this._scrollToEnd = false;
 	}
 
 	scrollToBottom(): void {
-		this._offset = Infinity;
-		// Will be clamped in render()
+		// Defer actual offset computation to render() where total line count is known
+		this._scrollToEnd = true;
 	}
 
 	invalidate(): void {
@@ -427,7 +442,12 @@ class ScrollView implements Component {
 		const allLines = this.inner.render(width);
 		const total = allLines.length;
 		const maxOffset = Math.max(0, total - this.maxVisibleRows);
-		this._offset = Math.min(this._offset, maxOffset);
+		if (this._scrollToEnd) {
+			this._offset = maxOffset;
+			this._scrollToEnd = false;
+		} else {
+			this._offset = Math.min(this._offset, maxOffset);
+		}
 		const end = Math.min(this._offset + this.maxVisibleRows, total);
 		return allLines.slice(this._offset, end);
 	}
@@ -569,25 +589,15 @@ export default function (pi: ExtensionAPI) {
 	// -----------------------------------------------------------------------
 
 	/**
-	 * Recompute diff for a tracked file against its baseline.
-	 * Returns the current content if the file was read, or null if skipped/not found.
+	 * Unconditionally recompute diff for a tracked file against its baseline.
+	 * Use when the file is known to have changed (e.g. after tool execution, or on rebuild).
 	 */
-	async function recomputeTrackedFile(ctx: any, relPath: string, forceRecompute = false): Promise<string | null | undefined> {
+	async function recomputeTrackedFile(ctx: any, relPath: string): Promise<string | null | undefined> {
 		const baseline = baselines.get(relPath);
 		if (!baseline) return undefined;
 
-		// Stat-based change detection: skip expensive readFile + diff if mtime hasn't advanced.
-		// Note: this is a performance optimization, not a correctness guarantee.
-		// Always forced during tool_result and forced on rebuild to be safe.
-		if (!forceRecompute) {
-			const currentMtime = await getFileMtime(baseline.absPath);
-			if (!mtimeIndicatesChange(currentMtime, baseline.mtimeMs)) {
-				const existing = tracked.get(relPath);
-				return existing?.currentContent ?? null;
-			}
-		}
-
-		const current = await readTextOrNull(baseline.absPath);
+		const result = await readFileContent(baseline.absPath);
+		const current = "content" in result ? result.content : null;
 
 		if (baseline.originalContent === null) {
 			if (current === null) {
@@ -649,6 +659,24 @@ export default function (pi: ExtensionAPI) {
 			updatedAt: Date.now(),
 		});
 		return current;
+	}
+
+	/**
+	 * Stat-gated refresh: skip expensive readFile + diff if mtime hasn't advanced.
+	 * Falls through to recomputeTrackedFile when mtime indicates a change.
+	 * Note: this is a performance optimization, not a correctness guarantee.
+	 */
+	async function refreshTrackedFileIfChanged(ctx: any, relPath: string): Promise<string | null | undefined> {
+		const baseline = baselines.get(relPath);
+		if (!baseline) return undefined;
+
+		const currentMtime = await getFileMtime(baseline.absPath);
+		if (!mtimeIndicatesChange(currentMtime, baseline.mtimeMs)) {
+			const existing = tracked.get(relPath);
+			return existing?.currentContent ?? null;
+		}
+
+		return recomputeTrackedFile(ctx, relPath);
 	}
 
 	// -----------------------------------------------------------------------
@@ -815,7 +843,7 @@ export default function (pi: ExtensionAPI) {
 		// Force recompute on rebuild — mtime from a previous session isn't
 		// reliable (process restart, system reboot, clock changes)
 		for (const relPath of baselines.keys()) {
-			await recomputeTrackedFile(ctx, relPath, true);
+			await recomputeTrackedFile(ctx, relPath);
 		}
 
 		updateUi(ctx);
@@ -839,7 +867,9 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 
-		while (true) {
+		let overlayActive = true;
+
+		while (overlayActive) {
 			await ctx.waitForIdle();
 			updateUi(ctx);
 
@@ -856,9 +886,8 @@ export default function (pi: ExtensionAPI) {
 			}));
 
 			const selectItems: SelectItem[] = [
-				{ value: "__accept__", label: "Accept all changes", description: "Keep files, clear log" },
-				{ value: "__decline__", label: "Undo all changes", description: "Restore originals" },
-				{ value: "__sep__", label: "────────", description: "" },
+				{ value: ACTION_ACCEPT, label: "Accept all changes", description: "Keep files, clear log" },
+				{ value: ACTION_DECLINE, label: "Undo all changes", description: "Restore originals" },
 				...fileItems,
 			];
 
@@ -877,7 +906,6 @@ export default function (pi: ExtensionAPI) {
 				});
 
 				list.onSelect = (item) => {
-					if (item.value === "__sep__") return;
 					done(item.value);
 				};
 				list.onCancel = () => done(null);
@@ -901,11 +929,11 @@ export default function (pi: ExtensionAPI) {
 
 			if (!picked) return;
 
-			if (picked === "__accept__") {
+			if (picked === ACTION_ACCEPT) {
 				await acceptAll(ctx);
 				return;
 			}
-			if (picked === "__decline__") {
+			if (picked === ACTION_DECLINE) {
 				await declineAll(ctx);
 				return;
 			}
@@ -926,7 +954,7 @@ export default function (pi: ExtensionAPI) {
 				await declineFile(ctx, t.path, ctx.cwd);
 				continue;
 			}
-			return;
+			overlayActive = false;
 		}
 	}
 
@@ -1057,12 +1085,11 @@ export default function (pi: ExtensionAPI) {
 			// Skip binary files
 			if (await isBinaryFile(absPath)) return;
 
-			const beforeMtime = await getFileMtime(absPath);
-
 			// If no baseline exists yet, save it NOW — before the tool executes.
 			// A failed baseline save degrades gracefully (file won't appear in
 			// changes list) but does NOT block pi's core functionality.
 			if (!baselines.has(relPath)) {
+				const beforeMtime = await getFileMtime(absPath);
 				const result = await saveBaselineToDisk(ctx.cwd, ctx.sessionManager.getSessionId(), relPath, absPath, beforeMtime);
 				if (result) {
 					baselines.set(relPath, {
@@ -1079,7 +1106,6 @@ export default function (pi: ExtensionAPI) {
 			pendingByToolCallId.set(event.toolCallId, {
 				path: relPath,
 				absPath,
-				beforeMtimeMs: beforeMtime,
 			});
 		}
 	});
@@ -1097,8 +1123,8 @@ export default function (pi: ExtensionAPI) {
 		if (!pending) return;
 
 		// Recompute diff — baseline was already saved in tool_call.
-		// forceRecompute = true since we know the file just changed.
-		const currentContent = await recomputeTrackedFile(ctx, pending.path, true);
+		// We know the file just changed, so unconditional recompute.
+		const currentContent = await recomputeTrackedFile(ctx, pending.path);
 
 		// If file is back to original, remove baseline + untrack
 		const baseline = baselines.get(pending.path);
