@@ -1,13 +1,13 @@
 import type { ExtensionAPI, ExtensionCommandContext } from "@mariozechner/pi-coding-agent";
 import {
-	DynamicBorder,
 	getMarkdownTheme,
 	isEditToolResult,
 	isToolCallEventType,
 	isWriteToolResult,
 } from "@mariozechner/pi-coding-agent";
 import type { SelectItem } from "@mariozechner/pi-tui";
-import { Container, Key, Markdown, SelectList, Text, matchesKey } from "@mariozechner/pi-tui";
+import { Container, Key, Markdown, SelectList, Text, matchesKey, truncateToWidth, visibleWidth } from "@mariozechner/pi-tui";
+import type { Component } from "@mariozechner/pi-tui";
 import { createTwoFilesPatch } from "diff";
 import {
 	readFile,
@@ -31,6 +31,7 @@ import { tmpdir } from "node:os";
 type Baseline = {
 	path: string; // normalized relative path (key)
 	absPath: string;
+	displayPath: string;
 	originalContent: string | null; // null = file was created by pi
 	mtimeMs: number | null; // mtime of the file when baseline was captured
 	createdAt: number;
@@ -83,13 +84,26 @@ function stripAtPrefix(p: string): string {
 	return p.startsWith("@") ? p.slice(1) : p;
 }
 
-function normalizeToolPath(cwd: string, raw: string): { absPath: string; relPath: string } {
+function normalizeToolPath(cwd: string, raw: string): { absPath: string; relPath: string; displayPath: string } {
 	const cleaned = stripAtPrefix(raw);
 	const absPath = resolve(cwd, cleaned);
 	const rel = relative(cwd, absPath);
+	const isWithinCwd = rel && !rel.startsWith("..") && rel !== "";
 	// If path escapes cwd, use full absolute path as key to prevent collisions
-	const relPath = rel && !rel.startsWith("..") && rel !== "" ? rel : absPath;
-	return { absPath, relPath };
+	const relPath = isWithinCwd ? rel : absPath;
+	// Display path: prefer relative to cwd, then relative to homedir (~), then absolute
+	let displayPath: string;
+	if (isWithinCwd) {
+		displayPath = rel;
+	} else {
+		const homeDir = process.env.HOME || process.env.USERPROFILE || "";
+		if (homeDir && absPath.startsWith(homeDir + "/")) {
+			displayPath = "~/" + absPath.slice(homeDir.length + 1);
+		} else {
+			displayPath = absPath;
+		}
+	}
+	return { absPath, relPath, displayPath };
 }
 
 // ---------------------------------------------------------------------------
@@ -342,6 +356,84 @@ function mtimeIndicatesChange(currentMtime: number | null, baselineMtime: number
 }
 
 // ---------------------------------------------------------------------------
+// BorderedContainer — wraps child content with left/right side borders
+// ---------------------------------------------------------------------------
+
+class BorderedContainer implements Component {
+	private inner: Component;
+	private colorFn: (str: string) => string;
+
+	constructor(inner: Component, colorFn: (str: string) => string) {
+		this.inner = inner;
+		this.colorFn = colorFn;
+	}
+
+	invalidate(): void {
+		this.inner.invalidate();
+	}
+
+	render(width: number): string[] {
+		const innerWidth = Math.max(1, width - 4); // │ + space ... space + │ = 4 cols
+		const innerLines = this.inner.render(innerWidth);
+		const border = this.colorFn("│");
+		const top = this.colorFn("┌" + "─".repeat(width - 2) + "┐");
+		const bottom = this.colorFn("└" + "─".repeat(width - 2) + "┘");
+		const bodyLines = innerLines.map((line: string) => {
+			const vWidth = visibleWidth(line);
+			const pad = Math.max(0, innerWidth - vWidth);
+			return border + " " + line + " ".repeat(pad) + " " + border;
+		});
+		return [top, ...bodyLines, bottom];
+	}
+}
+
+// ---------------------------------------------------------------------------
+// ScrollView — scrollable viewport over a child component's output
+// ---------------------------------------------------------------------------
+
+class ScrollView implements Component {
+	private inner: Component;
+	private _offset = 0;
+	private maxVisibleRows: number;
+
+	constructor(inner: Component, maxVisibleRows: number) {
+		this.inner = inner;
+		this.maxVisibleRows = maxVisibleRows;
+	}
+
+	scrollUp(n: number = 1): void {
+		this._offset = Math.max(0, this._offset - n);
+	}
+
+	scrollDown(n: number = 1): void {
+		this._offset += n;
+		// Will be clamped in render()
+	}
+
+	scrollToTop(): void {
+		this._offset = 0;
+	}
+
+	scrollToBottom(): void {
+		this._offset = Infinity;
+		// Will be clamped in render()
+	}
+
+	invalidate(): void {
+		this.inner.invalidate();
+	}
+
+	render(width: number): string[] {
+		const allLines = this.inner.render(width);
+		const total = allLines.length;
+		const maxOffset = Math.max(0, total - this.maxVisibleRows);
+		this._offset = Math.min(this._offset, maxOffset);
+		const end = Math.min(this._offset + this.maxVisibleRows, total);
+		return allLines.slice(this._offset, end);
+	}
+}
+
+// ---------------------------------------------------------------------------
 // Diff helpers
 // ---------------------------------------------------------------------------
 
@@ -366,6 +458,22 @@ function patchFromBaseline(displayPath: string, original: string | null, current
 
 function formatAddedRemovedPlain(added: number, removed: number): string {
 	return `(+${added}/-${removed})`;
+}
+
+/** Truncate from the left, keeping the end of the string (e.g. "…ir/file.ts"). */
+function truncateLeft(text: string, maxWidth: number): string {
+	if (visibleWidth(text) <= maxWidth) return text;
+	const ellipsis = "…";
+	const targetWidth = maxWidth - visibleWidth(ellipsis);
+	if (targetWidth <= 0) return ellipsis;
+	// Find the shortest suffix that fits within targetWidth.
+	// File paths have no ANSI codes, so direct slicing is safe.
+	for (let i = 1; i <= text.length; i++) {
+		if (visibleWidth(text.slice(i)) <= targetWidth) {
+			return ellipsis + text.slice(i);
+		}
+	}
+	return ellipsis;
 }
 
 function styleAddedRemovedForList(theme: any, text: string): string {
@@ -486,12 +594,12 @@ export default function (pi: ExtensionAPI) {
 				tracked.delete(relPath);
 				return null;
 			}
-			const diff = patchFromBaseline(baseline.path, null, current);
+			const diff = patchFromBaseline(baseline.displayPath, null, current);
 			const { added, removed } = countDiffLines(diff);
 			tracked.set(relPath, {
 				path: baseline.path,
 				absPath: baseline.absPath,
-				displayPath: baseline.path,
+				displayPath: baseline.displayPath,
 				originalContent: null,
 				currentContent: current,
 				diff,
@@ -504,12 +612,12 @@ export default function (pi: ExtensionAPI) {
 		}
 
 		if (current === null) {
-			const diff = patchFromBaseline(baseline.path, baseline.originalContent, "");
+			const diff = patchFromBaseline(baseline.displayPath, baseline.originalContent, "");
 			const { added, removed } = countDiffLines(diff);
 			tracked.set(relPath, {
 				path: baseline.path,
 				absPath: baseline.absPath,
-				displayPath: baseline.path,
+				displayPath: baseline.displayPath,
 				originalContent: baseline.originalContent,
 				currentContent: "",
 				diff,
@@ -526,12 +634,12 @@ export default function (pi: ExtensionAPI) {
 			return current;
 		}
 
-		const diff = patchFromBaseline(baseline.path, baseline.originalContent, current);
+		const diff = patchFromBaseline(baseline.displayPath, baseline.originalContent, current);
 		const { added, removed } = countDiffLines(diff);
 		tracked.set(relPath, {
 			path: baseline.path,
 			absPath: baseline.absPath,
-			displayPath: baseline.path,
+			displayPath: baseline.displayPath,
 			originalContent: baseline.originalContent,
 			currentContent: current,
 			diff,
@@ -684,7 +792,7 @@ export default function (pi: ExtensionAPI) {
 		const manifest = await readManifest(cwd, sessionId);
 
 		for (const [relPath, entry] of Object.entries(manifest.files)) {
-			const { absPath } = normalizeToolPath(cwd, relPath);
+			const { absPath, displayPath } = normalizeToolPath(cwd, relPath);
 			const originalContent = await loadBaselineFromDisk(cwd, sessionId, relPath);
 
 			if (originalContent === undefined) {
@@ -695,6 +803,7 @@ export default function (pi: ExtensionAPI) {
 			baselines.set(relPath, {
 				path: relPath,
 				absPath,
+				displayPath,
 				originalContent,
 				mtimeMs: entry.mtimeMs,
 				createdAt: entry.timestamp,
@@ -755,7 +864,6 @@ export default function (pi: ExtensionAPI) {
 
 			const picked = await ctx.ui.custom<string | null>((tui, theme, _kb, done) => {
 				const container = new Container();
-				container.addChild(new DynamicBorder((s: string) => theme.fg("accent", s)));
 				container.addChild(new Text(theme.fg("accent", theme.bold("File changes")), 1, 0));
 
 				const list = new SelectList(selectItems, Math.min(16, selectItems.length), {
@@ -764,6 +872,8 @@ export default function (pi: ExtensionAPI) {
 					description: (t) => styleAddedRemovedForList(theme, t),
 					scrollInfo: (t) => theme.fg("dim", t),
 					noMatch: (t) => theme.fg("warning", t),
+				}, {
+					truncatePrimary: (ctx) => truncateLeft(ctx.text, ctx.maxWidth),
 				});
 
 				list.onSelect = (item) => {
@@ -776,11 +886,12 @@ export default function (pi: ExtensionAPI) {
 				container.addChild(
 					new Text(theme.fg("dim", "↑↓ navigate • enter select • esc close • type to filter"), 1, 0)
 				);
-				container.addChild(new DynamicBorder((s: string) => theme.fg("accent", s)));
+
+				const bordered = new BorderedContainer(container, (s: string) => theme.fg("accent", s));
 
 				return {
-					render: (w) => container.render(w),
-					invalidate: () => container.invalidate(),
+					render: (w) => bordered.render(w),
+					invalidate: () => bordered.invalidate(),
 					handleInput: (data) => {
 						list.handleInput(data);
 						tui.requestRender();
@@ -823,22 +934,33 @@ export default function (pi: ExtensionAPI) {
 		const md = "```diff\n" + (t.diff.trimEnd() || "(no diff)") + "\n```";
 
 		return ctx.ui.custom<string | null>((tui, theme, _kb, done) => {
+			// Inner fixed lines: title + help text = 2
+			// BorderedContainer adds: top border + bottom border = 2
+			// Total fixed: 4 lines
+			const FIXED_LINES = 2;
+			const BORDERED_OVERHEAD = 2;
+			const termRows = tui.terminal.rows;
+			const scrollRows = Math.max(1, termRows - FIXED_LINES - BORDERED_OVERHEAD);
+
+			const scrollView = new ScrollView(new Markdown(md, 1, 0, getMarkdownTheme()), scrollRows);
+
 			const container = new Container();
-			container.addChild(new DynamicBorder((s: string) => theme.fg("accent", s)));
 			container.addChild(new Text(theme.fg("accent", theme.bold(t.displayPath)), 1, 0));
-			container.addChild(new Markdown(md, 1, 0, getMarkdownTheme()));
+			container.addChild(scrollView);
 
 			const helpText = [
-				"ctrl+a = accept this file",
-				"ctrl+u = undo this file",
-				"esc = back to list",
+				"ctrl+a = accept",
+				"ctrl+u = undo",
+				"↑↓/pgup/pgdn = scroll",
+				"esc = back",
 			].join("  •  ");
 			container.addChild(new Text(theme.fg("dim", helpText), 1, 0));
-			container.addChild(new DynamicBorder((s: string) => theme.fg("accent", s)));
+
+			const bordered = new BorderedContainer(container, (s: string) => theme.fg("accent", s));
 
 			return {
-				render: (w) => container.render(w),
-				invalidate: () => container.invalidate(),
+				render: (w) => bordered.render(w),
+				invalidate: () => bordered.invalidate(),
 				handleInput: (data) => {
 					if (matchesKey(data, Key.escape) || matchesKey(data, Key.ctrl("c"))) {
 						done("back");
@@ -846,6 +968,24 @@ export default function (pi: ExtensionAPI) {
 						done("accept");
 					} else if (matchesKey(data, Key.ctrl("u"))) {
 						done("decline");
+					} else if (matchesKey(data, Key.up)) {
+						scrollView.scrollUp();
+						tui.requestRender();
+					} else if (matchesKey(data, Key.down)) {
+						scrollView.scrollDown();
+						tui.requestRender();
+					} else if (matchesKey(data, Key.pageUp)) {
+						scrollView.scrollUp(scrollRows);
+						tui.requestRender();
+					} else if (matchesKey(data, Key.pageDown)) {
+						scrollView.scrollDown(scrollRows);
+						tui.requestRender();
+					} else if (matchesKey(data, Key.home)) {
+						scrollView.scrollToTop();
+						tui.requestRender();
+					} else if (matchesKey(data, Key.end)) {
+						scrollView.scrollToBottom();
+						tui.requestRender();
 					} else {
 						tui.requestRender();
 					}
@@ -912,7 +1052,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("tool_call", async (event, ctx) => {
 		if (isToolCallEventType("edit", event) || isToolCallEventType("write", event)) {
-			const { absPath, relPath } = normalizeToolPath(ctx.cwd, event.input.path);
+			const { absPath, relPath, displayPath } = normalizeToolPath(ctx.cwd, event.input.path);
 
 			// Skip binary files
 			if (await isBinaryFile(absPath)) return;
@@ -928,6 +1068,7 @@ export default function (pi: ExtensionAPI) {
 					baselines.set(relPath, {
 						path: relPath,
 						absPath,
+						displayPath,
 						originalContent: result.originalContent,
 						mtimeMs: result.entry.mtimeMs,
 						createdAt: result.entry.timestamp,
